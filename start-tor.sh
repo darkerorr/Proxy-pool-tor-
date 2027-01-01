@@ -2,6 +2,8 @@
 # start-tor.sh — lance le pool de noeuds Tor (ports 9050..) en tant que tornode.
 set -uo pipefail
 N=${N:-4}; BASE=${BASE:-9050}
+[[ $N =~ ^[1-9][0-9]?$ && $BASE =~ ^[1-9][0-9]{3}$ ]] || { echo "N ou BASE invalide" >&2; exit 1; }
+(( BASE + N - 1 <= 65535 )) || { echo "N ou BASE invalide" >&2; exit 1; }
 DIR=/var/lib/torpool; RUN=$DIR/run; DATA=$DIR/data
 TORNODE_UID=$(id -u tornode 2>/dev/null) || TORNODE_UID=""
 TORNODE_GID=$(id -g tornode 2>/dev/null) || TORNODE_GID=""
@@ -12,15 +14,16 @@ die(){ printf '%s[x]%s %s\n' "$r" "$z" "$*" >&2; exit 1; }
 # on l'utilise. Le nombre de noeuds prets redescend via un fichier d'etat.
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   command -v tor >/dev/null 2>&1 || die "tor manquant"
-  SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-  # la partie root ecrit sur stdout ; on recupere le compte de noeuds prets
-  # (pas de fichier /tmp partage : fs.protected_regular=1 bloque l'ecriture
-  # root dans un fichier possede par l'utilisateur dans /tmp).
+  # la partie root doit toujours etre la copie root:root de /usr/local/bin,
+  # jamais le script du projet modifiable par l'utilisateur.
+  TARGET=/usr/local/bin/start-tor.sh
+  [[ -f $TARGET && $(stat -c '%u:%a' "$TARGET" 2>/dev/null) == 0:755 ]] \
+    || die "scripts root non installés dans /usr/local/bin (propriétaire root, mode 755)"
   if sudo -n true 2>/dev/null; then
-    OUT=$(sudo -n env N="$N" BASE="$BASE" bash "$SELF")
+    OUT=$(sudo -n env N="$N" BASE="$BASE" bash "$TARGET")
   else
     command -v pkexec >/dev/null 2>&1 || die "pkexec manquant (polkit)"
-    OUT=$(pkexec --user root env N="$N" BASE="$BASE" bash "$SELF")
+    OUT=$(pkexec --user root env N="$N" BASE="$BASE" bash "$TARGET")
   fi
   rc=$?
   printf '%s\n' "$OUT" | grep -v '^UP=' || true
@@ -34,12 +37,26 @@ if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
 fi
 
 # --- on est root ---
+[[ $(stat -c %u "$0" 2>/dev/null) == 0 ]] \
+  || die "exécution root refusée : installer les scripts dans /usr/local/bin (propriétaire root)"
 command -v tor >/dev/null 2>&1 || die "tor manquant"
-[[ -n $TORNODE_UID ]] || die "utilisateur tornode absent (sudo useradd -r -s /usr/sbin/nologin tornode)"
-install -d -o tornode -g tornode -m 750 "$DIR"
-install -d -o tornode -g tornode -m 700 "$RUN" "$DATA"
-# discret : aucun journal sur disque (les anciens journaux notice sont effaces)
-rm -f "$DIR"/logs/*.log 2>/dev/null; rmdir "$DIR/logs" 2>/dev/null || true
+[[ -n $TORNODE_UID && -n $TORNODE_GID ]] || die "utilisateur tornode absent (sudo useradd -r -s /usr/sbin/nologin tornode)"
+# $DIR appartient a root : tornode ne peut pas y remplacer des fichiers/dossiers.
+install -d -o root -g "$TORNODE_GID" -m 750 "$DIR"
+chown 0:"$TORNODE_GID" "$DIR"; chmod 750 "$DIR"
+# nettoyage sur : ne jamais suivre un ancien lien symbolique cree par tornode
+rm -f -- "$DIR/launch-node.sh" "$DIR/node-status.sh" "$DIR/pool.txt"
+if [[ -L $DIR/logs ]]; then
+  rm -f -- "$DIR/logs"
+elif [[ -d $DIR/logs ]]; then
+  rm -f -- "$DIR"/logs/*.log 2>/dev/null
+  rmdir "$DIR/logs" 2>/dev/null || true
+fi
+for d in "$RUN" "$DATA"; do
+  if [[ -L $d || ( -e $d && ! -d $d ) ]]; then rm -f -- "$d"; fi
+  install -d -o "$TORNODE_UID" -g "$TORNODE_GID" -m 700 "$d"
+  chown "$TORNODE_UID:$TORNODE_GID" "$d"; chmod 700 "$d"
+done
 
 # lance une commande en tornode : setpriv evite sudo (qui pend quand stdin
 # est un socket).
@@ -56,7 +73,7 @@ cat > "$NODE_LAUNCH" <<'EOS'
 # usage: launch-node.sh <pidfile> <tor_bin> <torrc>
 exec setsid --fork /bin/sh -c 'umask 077; echo $$ > "$1"; exec "$2" -f "$3"' _ "$1" "$2" "$3" </dev/null >/dev/null 2>&1
 EOS
-chown "$TORNODE_UID:$TORNODE_GID" "$NODE_LAUNCH"; chmod 700 "$NODE_LAUNCH"
+chown 0:"$TORNODE_GID" "$NODE_LAUNCH"; chmod 750 "$NODE_LAUNCH"
 
 # verification d'etat sans journal : interroge le ControlPort (cookie auth).
 NODE_STATUS=$DIR/node-status.sh
@@ -75,7 +92,7 @@ while IFS= read -r -t 2 line <&3; do
 done
 (( found == 1 ))
 EOS
-chown "$TORNODE_UID:$TORNODE_GID" "$NODE_STATUS"; chmod 700 "$NODE_STATUS"
+chown 0:"$TORNODE_GID" "$NODE_STATUS"; chmod 750 "$NODE_STATUS"
 
 start_node() {
   local p=$1 c=$2 d="$DATA/$1"
@@ -98,7 +115,7 @@ EOF
 
 node_alive() {
   local p=$1 d="$DATA/$1" pf="$RUN/$1.pid" pid
-  [[ -r $pf ]] || return 1
+  [[ -f $pf && ! -L $pf && -r $pf ]] || return 1
   pid=$(cat "$pf" 2>/dev/null) || return 1
   [[ $pid =~ ^[0-9]+$ ]] || return 1
   [[ $(cat "/proc/$pid/comm" 2>/dev/null) == tor ]] || return 1

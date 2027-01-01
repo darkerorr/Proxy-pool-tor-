@@ -4,11 +4,15 @@ set -uo pipefail
 DIR=/var/lib/torpool; RUN=$DIR/run; DATA=$DIR/data
 TORNODE_UID=$(id -u tornode 2>/dev/null) || TORNODE_UID=""
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
-  # UDIR doit rester le dossier de l'utilisateur, calcule avant le pkexec
-  SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-  exec pkexec --user root env UDIR="${XDG_DATA_HOME:-$HOME/.local/share}/torpool" bash "$SELF" "$@"
+  # ancien dossier utilisateur (pool.txt) : l'utilisateur peut l'effacer lui-meme
+  if [[ -n ${HOME:-} ]]; then rm -rf -- "$HOME/.local/share/torpool" 2>/dev/null || true; fi
+  TARGET=/usr/local/bin/stop-tor.sh
+  [[ -f $TARGET && $(stat -c '%u:%a' "$TARGET" 2>/dev/null) == 0:755 ]] \
+    || { echo "scripts root non installés dans /usr/local/bin (propriétaire root, mode 755)" >&2; exit 1; }
+  exec pkexec --user root bash "$TARGET" "$@"
 fi
-UDIR="${UDIR:-}"
+[[ $(stat -c %u "$0" 2>/dev/null) == 0 ]] \
+  || { echo "exécution root refusée : installer les scripts dans /usr/local/bin (propriétaire root)" >&2; exit 1; }
 n=0
 declare -A seen=()
 
@@ -29,7 +33,7 @@ term_pid() {
 
 # 1) par les fichiers pid (chemin normal)
 for f in "$RUN"/*.pid; do
-  [[ -f $f ]] || continue
+  [[ -f $f && ! -L $f ]] || continue
   pid=$(cat "$f" 2>/dev/null) || pid=
   rm -f "$f"
   [[ $pid =~ ^[0-9]+$ ]] || continue
@@ -51,9 +55,14 @@ for _ in $(seq 1 10); do
 done
 [[ -n $TORNODE_UID ]] && pkill -KILL -u "$TORNODE_UID" -x tor 2>/dev/null
 
-# nettoyage complet : aucune trace lisible du pool
-rm -rf "${DATA:?}"/* "$RUN"/* "$DIR/pool.txt" "$DIR/launch-node.sh" "$DIR/node-status.sh"
-rm -f "$DIR"/logs/*.log 2>/dev/null; rmdir "$DIR/logs" 2>/dev/null || true
-# cote utilisateur : plus rien ne doit trahir le pool (liste des ports)
-[[ -n $UDIR ]] && rm -rf "$UDIR"
+# nettoyage : on garde DataDirectory (relais de garde et consensus reutilises
+# au prochain demarrage) ; on ne suit aucun lien symbolique dans logs.
+rm -f -- "$DIR/pool.txt" "$DIR/launch-node.sh" "$DIR/node-status.sh"
+rm -rf -- "$RUN"/* 2>/dev/null || true
+if [[ -L $DIR/logs ]]; then
+  rm -f -- "$DIR/logs"
+elif [[ -d $DIR/logs ]]; then
+  rm -f -- "$DIR"/logs/*.log 2>/dev/null
+  rmdir "$DIR/logs" 2>/dev/null || true
+fi
 echo "$n noeud(s) coupé(s)."
