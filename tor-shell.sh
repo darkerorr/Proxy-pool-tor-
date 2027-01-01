@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# tor-shell.sh — ouvre un shell dont TOUT le TCP sort par Tor
+set -uo pipefail
+
+DIR="$HOME/.local/share/torpool"
+LIB="/usr/lib/libproxychains4.so"
+g=$'\e[32m'; r=$'\e[31m'; z=$'\e[0m'
+die(){ printf '%s[x]%s %s\n' "$r" "$z" "$*" >&2; exit 1; }
+open(){ (exec 3<>/dev/tcp/127.0.0.1/"$1") 2>/dev/null; }
+
+[[ -r "$LIB" ]] || die "libproxychains4.so absente : sudo pacman -S proxychains-ng"
+[[ -f "$DIR/pool.txt" ]] || die "pool éteint : lance ./start-tor.sh"
+
+PORT="${TOR_PORT:-}"
+if [[ -z "$PORT" ]]; then
+  while read -r _ _ p; do
+    open "$p" && { PORT=$p; break; }
+  done < "$DIR/pool.txt"
+fi
+[[ -n "$PORT" ]] || die "aucun noeud Tor joignable"
+
+CONF="$DIR/shell.conf"
+cat > "$CONF" <<EOF
+strict_chain
+proxy_dns
+remote_dns_subnet 224
+tcp_read_time_out 15000
+tcp_connect_time_out 8000
+localnet 127.0.0.0/255.0.0.0
+localnet ::1/128
+[ProxyList]
+socks5 127.0.0.1 $PORT
+EOF
+chmod 600 "$CONF"
+
+ip=$(curl -s -m 15 --socks5-hostname 127.0.0.1:"$PORT" https://check.torproject.org/api/ip)
+printf '%s[+]%s sortie Tor : %s  (port %s)\n' "$g" "$z" "$ip" "$PORT"
+printf '    exit pour quitter — sudo contourne Tor, voir README\n\n'
+
+export LD_PRELOAD="$LIB"
+export PROXYCHAINS_CONF_FILE="$CONF"
+export PROXYCHAINS_QUIET_MODE=1
+export TOR_PORT="$PORT"
+export TOR_SHELL=1
+
+exec fish --init-command '
+  function fish_prompt
+    set_color green; echo -n "[tor:$TOR_PORT] "; set_color normal
+    echo -n (prompt_pwd) "> "
+  end
+'
