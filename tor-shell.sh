@@ -1,32 +1,25 @@
 #!/usr/bin/env bash
 # tor-shell.sh — ouvre un shell dont TOUT le TCP sort par Tor
 set -uo pipefail
-
-# même dossier que start-tor.sh (et non plus ~/.local/share/torpool, qui
-# n'avait jamais de pool.txt)
-UDIR="$HOME/.local/share/torpool"
-DIR=/var/lib/torpool
-POOL=""
-for c in "$UDIR/pool.txt" "$DIR/pool.txt"; do [[ -r "$c" ]] && { POOL=$c; break; }; done
+BASE=${TOR_BASE:-9050}; N=${TOR_N:-4}
 LIB="/usr/lib/libproxychains4.so"
 g=$'\e[32m'; r=$'\e[31m'; z=$'\e[0m'
 die(){ printf '%s[x]%s %s\n' "$r" "$z" "$*" >&2; exit 1; }
 open(){ (exec 3<>/dev/tcp/127.0.0.1/"$1") 2>/dev/null; }
 
 [[ -r "$LIB" ]] || die "libproxychains4.so absente : sudo pacman -S proxychains-ng"
-[[ -n "$POOL" ]] || die "pool éteint : lance ./start-tor.sh"
 
+# pas de fichier de liste (pool.txt) : on sonde directement les ports du pool.
 PORT="${TOR_PORT:-}"
 if [[ -z "$PORT" ]]; then
-  while read -r _ _ p; do
-    [[ -n "${p:-}" ]] || continue
+  for i in $(seq 1 "$N"); do
+    p=$((BASE+i-1))
     open "$p" && { PORT=$p; break; }
-  done < "$POOL"
+  done
 fi
-[[ -n "$PORT" ]] || die "aucun noeud Tor joignable"
+[[ -n "$PORT" ]] || die "pool éteint : lance ./start-tor.sh"
 
 # le shell tourne en utilisateur normal : conf chez soi, pas dans /var/lib
-# (l'ancien "$DIR/shell.conf" échouait en 'Permission denied' hors root)
 RT="${XDG_RUNTIME_DIR:-/tmp}"
 CONF="$RT/tor-shell-$UID.conf"
 (umask 077; cat > "$CONF") <<EOF

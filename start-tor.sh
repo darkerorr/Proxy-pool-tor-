@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # start-tor.sh — lance le pool de noeuds Tor (ports 9050..) en tant que tornode.
 set -uo pipefail
-N=${N:-4}; BASE=9050
-DIR=/var/lib/torpool; RUN=$DIR/run; LOG=$DIR/logs; DATA=$DIR/data
+N=${N:-4}; BASE=${BASE:-9050}
+DIR=/var/lib/torpool; RUN=$DIR/run; DATA=$DIR/data
 TORNODE_UID=$(id -u tornode 2>/dev/null) || TORNODE_UID=""
 TORNODE_GID=$(id -g tornode 2>/dev/null) || TORNODE_GID=""
 b=$'\e[1m'; g=$'\e[32m'; r=$'\e[31m'; y=$'\e[33m'; z=$'\e[0m'
@@ -16,13 +16,11 @@ if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   # la partie root ecrit sur stdout ; on recupere le compte de noeuds prets
   # (pas de fichier /tmp partage : fs.protected_regular=1 bloque l'ecriture
   # root dans un fichier possede par l'utilisateur dans /tmp).
-  UDIR="$HOME/.local/share/torpool"
-  OWNER_UID=$(id -u); OWNER_GID=$(id -g)
   if sudo -n true 2>/dev/null; then
-    OUT=$(sudo -n env N="$N" BASE="$BASE" UDIR="$UDIR" OWNER_UID="$OWNER_UID" OWNER_GID="$OWNER_GID" bash "$SELF")
+    OUT=$(sudo -n env N="$N" BASE="$BASE" bash "$SELF")
   else
     command -v pkexec >/dev/null 2>&1 || die "pkexec manquant (polkit)"
-    OUT=$(pkexec --user root env N="$N" BASE="$BASE" UDIR="$UDIR" OWNER_UID="$OWNER_UID" OWNER_GID="$OWNER_GID" bash "$SELF")
+    OUT=$(pkexec --user root env N="$N" BASE="$BASE" bash "$SELF")
   fi
   rc=$?
   printf '%s\n' "$OUT" | grep -v '^UP=' || true
@@ -38,42 +36,95 @@ fi
 # --- on est root ---
 command -v tor >/dev/null 2>&1 || die "tor manquant"
 [[ -n $TORNODE_UID ]] || die "utilisateur tornode absent (sudo useradd -r -s /usr/sbin/nologin tornode)"
-install -d -o tornode -g tornode -m 750 "$DIR" "$LOG"
+install -d -o tornode -g tornode -m 750 "$DIR"
 install -d -o tornode -g tornode -m 700 "$RUN" "$DATA"
+# discret : aucun journal sur disque (les anciens journaux notice sont effaces)
+rm -f "$DIR"/logs/*.log 2>/dev/null; rmdir "$DIR/logs" 2>/dev/null || true
 
 # lance une commande en tornode : setpriv evite sudo (qui pend quand stdin
-# est un socket) et permet d'ecrire le pid correctement.
+# est un socket).
 as_node(){ setpriv --reuid="$TORNODE_UID" --regid="$TORNODE_GID" --init-groups -- "$@"; }
 
 # chemin de tor : /usr/bin/tor (root) même si tornode n'a pas le PATH
 TOR_BIN=$(command -v tor)
 
+# lanceur : setsid --fork cree un enfant ; cet enfant (sh) ecrit SON pid puis
+# devient tor par exec. Le pid ecrit est donc bien celui de tor.
+NODE_LAUNCH=$DIR/launch-node.sh
+cat > "$NODE_LAUNCH" <<'EOS'
+#!/bin/sh
+# usage: launch-node.sh <pidfile> <tor_bin> <torrc>
+exec setsid --fork /bin/sh -c 'umask 077; echo $$ > "$1"; exec "$2" -f "$3"' _ "$1" "$2" "$3" </dev/null >/dev/null 2>&1
+EOS
+chown "$TORNODE_UID:$TORNODE_GID" "$NODE_LAUNCH"; chmod 700 "$NODE_LAUNCH"
+
+# verification d'etat sans journal : interroge le ControlPort (cookie auth).
+NODE_STATUS=$DIR/node-status.sh
+cat > "$NODE_STATUS" <<'EOS'
+#!/bin/bash
+# usage: node-status.sh <control_port> <cookie_file>
+port=$1; cookie=$2
+[[ -r $cookie ]] || exit 1
+hex=$(od -An -tx1 -v "$cookie" 2>/dev/null | tr -d ' \n') || exit 1
+[[ -n $hex ]] || exit 1
+exec 3<>/dev/tcp/127.0.0.1/"$port" 2>/dev/null || exit 1
+printf 'AUTHENTICATE %s\r\nGETINFO status/bootstrap-phase\r\nQUIT\r\n' "$hex" >&3 || exit 1
+found=0
+while IFS= read -r -t 2 line <&3; do
+  case $line in *PROGRESS=100*) found=1; break;; esac
+done
+(( found == 1 ))
+EOS
+chown "$TORNODE_UID:$TORNODE_GID" "$NODE_STATUS"; chmod 700 "$NODE_STATUS"
+
 start_node() {
   local p=$1 c=$2 d="$DATA/$1"
   as_node install -d -m 700 "$d"
-  as_node tee "$d/torrc" >/dev/null <<EOF
+  # torrc en 600 (umask 077) ; pas de Log fichier : stdout/stderr -> /dev/null.
+  # NewCircuitPeriod/MaxCircuitDirtiness = valeurs par defaut de Tor (coherentes).
+  as_node sh -c 'umask 077; cat > "$1"' _ "$d/torrc" <<EOF
 SocksPort 127.0.0.1:$p IsolateSOCKSAuth
 ControlPort 127.0.0.1:$c
 CookieAuthentication 1
 CookieAuthFile $d/control_auth_cookie
 DataDirectory $d
-Log notice file $LOG/$p.log
 ClientOnly 1
-MaxCircuitDirtiness 60
 NewCircuitPeriod 30
+MaxCircuitDirtiness 600
 EOF
-  # setsid : noeud detache de la session du terminal (Ctrl-C ne le tue pas).
-  # </dev/null indispensable : sudo/setsid ne doivent pas heriter du socket du terminal.
-  # --fork : setsid detache un petit job (ppid 1) qui rend la main tout de suite.
-  # Le pid du job ($$) n'est pas celui de tor (le --fork cree un enfant) : on
-  # ecrit donc $PPID (le pid de setsid lui-meme, qui devient tor par exec).
-  as_node /bin/sh -c 'echo $PPID > "$2"; exec /usr/bin/setsid --fork "$3" -f "$1" </dev/null >/dev/null 2>&1' _ "$d/torrc" "$RUN/$p.pid" "$TOR_BIN" </dev/null >/dev/null 2>&1
+  # noeud detache de la session du terminal (Ctrl-C ne le tue pas).
+  as_node "$NODE_LAUNCH" "$RUN/$p.pid" "$TOR_BIN" "$d/torrc" </dev/null >/dev/null 2>&1
+}
+
+node_alive() {
+  local p=$1 d="$DATA/$1" pf="$RUN/$1.pid" pid
+  [[ -r $pf ]] || return 1
+  pid=$(cat "$pf" 2>/dev/null) || return 1
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  [[ $(cat "/proc/$pid/comm" 2>/dev/null) == tor ]] || return 1
+  cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ' | grep -q -- "-f $d/torrc"
+}
+
+# un tor deja lance pour ce noeud mais dont le pid n'a pas ete note (ancien bug)
+running_pid() {
+  local d=$1 pid
+  for pid in $(pgrep -u "$TORNODE_UID" -x tor 2>/dev/null); do
+    if cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ' | grep -q -- "-f $d/torrc"; then
+      printf '%s\n' "$pid"; return 0
+    fi
+  done
+  return 1
 }
 
 printf '%s[*]%s démarrage de %d noeuds...\n' "$b" "$z" "$N"
 for i in $(seq 1 "$N"); do
-  p=$((BASE+i-1)); c=$((p+1000))
-  if [[ -f "$RUN/$p.pid" ]] && as_node kill -0 "$(cat "$RUN/$p.pid")" 2>/dev/null; then continue; fi
+  p=$((BASE+i-1)); c=$((p+1000)); d="$DATA/$p"
+  if node_alive "$p"; then continue; fi
+  if pid=$(running_pid "$d"); then
+    as_node sh -c 'umask 077; echo "$1" > "$2"' _ "$pid" "$RUN/$p.pid"
+    continue
+  fi
+  rm -f "$RUN/$p.pid"
   start_node "$p" "$c"
 done
 
@@ -82,27 +133,14 @@ dl=$((SECONDS+150)); up=0
 while (( SECONDS < dl )); do
   up=0
   for i in $(seq 1 "$N"); do
-    as_node grep -q 'Bootstrapped 100%' "$LOG/$((BASE+i-1)).log" 2>/dev/null && up=$((up+1))
+    p=$((BASE+i-1))
+    as_node bash "$NODE_STATUS" "$((p+1000))" "$DATA/$p/control_auth_cookie" 2>/dev/null && up=$((up+1))
   done
   (( up >= N )) && break
   sleep 1
 done
 
-# pool.txt : liste lue par tor-shell.sh (3 colonnes : socks5h 127.0.0.1 port).
-# Le dossier /var/lib/torpool est en 750 tornode : l'utilisateur ne peut pas y
-# lire. On ecrit donc la liste dans SON dossier ~/.local/share/torpool (l'endroit
-# que tor-shell.sh attendait deja) ; pour root on garde aussi $DIR/pool.txt.
-as_node sh -c ": > '$DIR/pool.txt' && chmod 644 '$DIR/pool.txt'"
-for i in $(seq 1 "$N"); do
-  printf 'socks5h 127.0.0.1 %d\n' "$((BASE+i-1))" | as_node tee -a "$DIR/pool.txt" >/dev/null
-done
-# copie lisible cote utilisateur (owner = utilisateur qui a lance pkexec)
-UDIR="${UDIR:-}"
-if [[ -n $UDIR ]]; then
-  install -d -m 700 "$UDIR" && cp "$DIR/pool.txt" "$UDIR/pool.txt" && chmod 600 "$UDIR/pool.txt"
-  chown -R "${OWNER_UID:-0}":"${OWNER_GID:-0}" "$UDIR" 2>/dev/null || true
-fi
-
+# pas de pool.txt : tor-shell.sh sonde directement les ports 9050..
 printf 'UP=%d\n' "$up"
 (( up >= N )) && printf '%s[+]%s noeuds prets %d/%d\n' "$g" "$z" "$up" "$N" \
               || printf '%s[!]%s noeuds prets %d/%d\n' "$y" "$z" "$up" "$N"
