@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
+# guard-on.sh — kill-switch : seul le noeud tornode (le pool Tor) peut sortir.
 set -euo pipefail
-UID_T=$(id -u tornode)
-sudo nft -f - <<EOF
+UID_T=$(id -u tornode 2>/dev/null) || { echo "utilisateur tornode absent" >&2; exit 1; }
+# one-shot : si on a deja le root (pkexec/euid 0) on ne relance pas pkexec
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+  exec pkexec --user root "$0" "$@"
+fi
+# nft -f n'est pas atomique : chaque ligne est lue jusqu'au "}" final.
+# On ne supprime donc l'ancienne table qu'en toute fin, jamais au debut.
+nft -f - <<EOF
 table inet tor_guard
 delete table inet tor_guard
 table inet tor_guard {
@@ -16,5 +23,4 @@ table inet tor_guard {
   }
 }
 EOF
-echo "kill-switch ARMÉ — seul tornode sort. Plus rien si le pool meurt."
-
+echo "kill-switch ARME — seul tornode sort. Plus rien si le pool meurt."
