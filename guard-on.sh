@@ -23,9 +23,7 @@ table inet tor_guard {
     meta skuid $UID_T accept
     udp dport 53 drop
     tcp dport 53 drop
-    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept
     udp dport 67 accept
-    udp dport 123 accept
   }
   chain filter_forward {
     type filter hook forward priority 0; policy drop;

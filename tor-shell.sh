@@ -44,9 +44,10 @@ then die "impossible d'écrire la configuration proxychains"; fi
 chmod 600 "$CONF" || die "impossible de protéger la configuration proxychains"
 
 # verification discrete : une seule requete, via le proxy (--socks5-hostname),
-# timeout court, et on continue même si elle echoue (pool partiel)
+# timeout court. Sans confirmation "IsTor":true, on n'ouvre pas le shell.
 ip=$(curl -s -m 15 --socks5-hostname 127.0.0.1:"$PORT" https://check.torproject.org/api/ip 2>/dev/null || true)
-printf '%s[+]%s sortie Tor : %s  (port %s)\n' "$g" "$z" "${ip:-indéterminée}" "$PORT"
+[[ $ip == *'"IsTor":true'* ]] || die "vérification Tor échouée (réponse : ${ip:-aucune})"
+printf '%s[+]%s sortie Tor : %s  (port %s)\n' "$g" "$z" "$ip" "$PORT"
 printf '    exit pour quitter — sudo contourne Tor\n'
 
 # prompt fish dans un fichier dedie, source par eval (string collect) :
